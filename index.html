@@ -2407,6 +2407,9 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     if (/Invalid login credentials/i.test(m)) return 'Неверная почта или пароль';
     if (/Email not confirmed/i.test(m)) return 'Почта не подтверждена: открой письмо и нажми ссылку';
     if (/User already registered/i.test(m)) return 'Такая почта уже зарегистрирована, просто войди';
+    if (/not authorized|Error sending recovery/i.test(m)) return 'Письма с кодом пока не отправляются. Если где-то ты ещё в аккаунте, смени пароль там: вкладка «Друзья» → 🔑';
+    if (/Token has expired|otp_expired|invalid.*token/i.test(m)) return 'Код неверный или устарел. Проверь цифры или запроси новый';
+    if (/security purposes.*after/i.test(m)) return 'Код уже отправлен. Новый можно запросить через минуту';
     if (/Password should be/i.test(m)) return 'Пароль слишком короткий (нужно от 6 символов)';
     if (/profiles_nick_key|duplicate key.*nick/i.test(m)) return 'Этот ник уже занят';
     if (/nick_check|violates check constraint "profiles_nick/i.test(m)) return 'Ник: 3–20 символов, латиница, цифры и _';
@@ -2481,6 +2484,24 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     user = r.data.user; await loadMe();
     var pn = LS.get('sf_pending_nick', null);
     if (!me && pn) { try { await createProfile(pn); } catch (e) { /* ник заняли: спросим заново */ } }
+  }
+  // ---- забытый пароль: код из письма (шаблон Reset password должен содержать {{ .Token }}) ----
+  async function sendCode(email) {
+    var r = await sb.auth.resetPasswordForEmail(email);
+    if (r.error) throw r.error;
+  }
+  async function setPassword(pass) {
+    var r = await sb.auth.updateUser({ password: pass });
+    if (r.error && r.error.code !== 'same_password' && !/should be different/i.test(r.error.message || '')) throw r.error;
+  }
+  async function resetPassword(email, code, pass) {
+    code = String(code).replace(/\D/g, '');
+    if (!/^\d{6,10}$/.test(code)) throw new Error('Введи код из письма: только цифры');
+    if (pass.length < 6) throw new Error('Пароль слишком короткий (нужно от 6 символов)');
+    var r = await sb.auth.verifyOtp({ email: email, token: code, type: 'recovery' });
+    if (r.error) throw r.error;
+    user = r.data.user; await loadMe();
+    try { await setPassword(pass); } catch (e) { view.pw = true; throw new Error('Вход выполнен, но пароль не сменился: ' + errText(e) + '. Задай его ещё раз ниже'); }
   }
   async function createProfile(nick) {
     var loc = localProfile();
@@ -3009,7 +3030,23 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     root.innerHTML = '<div class="sf s-' + (view.sec || 'friends') + '">' + h + '</div>';
   }
 
+  function forgotHtml() {
+    var step2 = view.tab === 'code';
+    return '<div class="box" style="max-width:440px;margin:0 auto"><h3>Новый пароль</h3>' +
+      '<p class="mut">' + (step2 ? 'Если аккаунт с почтой ' + esc(view.email) + ' есть, туда придёт код. Проверь и папку «Спам».' : 'Напиши почту от аккаунта, пришлём на неё код.') + '</p>' + view.msg +
+      '<form data-form="' + (step2 ? 'code' : 'forgot') + '">' +
+      (step2 ? '<label class="mut">Код из письма</label><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="14" required>' +
+        '<label class="mut">Новый пароль (от 6 символов)</label><input name="pass" type="password" minlength="6" autocomplete="new-password" required>'
+        : '<label class="mut">Почта</label><input name="email" type="email" autocomplete="email" inputmode="email" value="' + esc(view.email || '') + '" required>') +
+      '<div class="row"><button class="pri" type="submit" style="flex:1">' + (step2 ? 'Сохранить и войти' : 'Прислать код') + '</button>' +
+      '<button type="button" data-act="tab" data-v="' + (step2 ? 'forgot' : 'login') + '" style="flex:1">' + (step2 ? 'Код не пришёл' : 'Назад') + '</button></div></form></div>';
+  }
+  function passHtml() {
+    return '<div class="box"><h3>Сменить пароль</h3><form data-form="newpass"><label class="mut">Новый пароль (от 6 символов)</label><input name="pass" type="password" minlength="6" autocomplete="new-password" required>' +
+      '<div class="row"><button class="pri" type="submit">Сохранить</button><button type="button" data-act="pw">Отмена</button></div></form></div>';
+  }
   function authHtml() {
+    if (view.tab === 'forgot' || view.tab === 'code') return forgotHtml();
     var reg = view.tab === 'reg';
     return '<div class="box" style="max-width:440px;margin:0 auto"><h3>' + (reg ? 'Регистрация' : 'Вход') + '</h3>' +
       '<p class="mut">С аккаунтом предметы, отметки и конспекты хранятся в облаке и вернутся на любом устройстве после входа. Ещё он нужен для друзей и рейтинга.</p>' + view.msg +
@@ -3017,7 +3054,8 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
       '<label class="mut">Пароль</label><input name="pass" type="password" minlength="6" autocomplete="' + (reg ? 'new-password' : 'current-password') + '" required>' +
       (reg ? '<label class="mut">Ник (по нему тебя найдут): латиница, цифры, _</label><input name="nick" pattern="[a-zA-Z0-9_]{3,20}" autocapitalize="off" autocorrect="off" required>' : '') +
       '<div class="row"><button class="pri" type="submit" style="flex:1">' + (reg ? 'Создать аккаунт' : 'Войти') + '</button>' +
-      '<button type="button" data-act="tab" data-v="' + (reg ? 'login' : 'reg') + '" style="flex:1">' + (reg ? 'У меня есть аккаунт' : 'Зарегистрироваться') + '</button></div></form></div>';
+      '<button type="button" data-act="tab" data-v="' + (reg ? 'login' : 'reg') + '" style="flex:1">' + (reg ? 'У меня есть аккаунт' : 'Зарегистрироваться') + '</button></div>' +
+      (reg ? '' : '<div class="row" style="margin-top:10px"><button type="button" data-act="forgot" style="flex:1">Забыли пароль?</button></div>') + '</form></div>';
   }
   function nickHtml() {
     return '<div class="box" style="max-width:440px;margin:0 auto"><h3>Придумай ник</h3><p class="mut">По нику тебя найдут друзья. 3–20 символов: латиница, цифры, _.</p>' + view.msg +
@@ -3033,7 +3071,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
       (online() ? (lastErr ? '⚠ ' + esc(lastErr) : st && st.at ? '☁️ сохранено в облаке ' + ago(st.at) : 'ещё не сохранено в облаке') : 'нет сети: в облако отправлю позже') + '</span></div></div>' +
       '<div class="row hbtn"><select data-act="privacy" aria-label="Кто видит мой прогресс" style="width:auto;margin:0">' +
       '<option value="friends"' + (me.privacy === 'friends' ? ' selected' : '') + '>Прогресс видят друзья</option><option value="me"' + (me.privacy === 'me' ? ' selected' : '') + '>Прогресс вижу только я</option></select>' +
-      '<button data-act="sync" aria-label="Обновить">⟳</button><button class="no" data-act="logout">Выйти</button></div></div>' + view.msg + '</div>';
+      '<button data-act="sync" aria-label="Обновить">⟳</button><button data-act="pw" aria-label="Сменить пароль" title="Сменить пароль">🔑</button><button class="no" data-act="logout">Выйти</button></div></div>' + view.msg + '</div>';
 
     var sec = view.sec || 'friends';
     var segs = '<div class="segs">' + [['friends', 'Друзья'], ['req', 'Заявки' + (inc.length ? '<span class="cnt">' + inc.length + '</span>' : '')], ['find', 'Найти'], ['top', 'Рейтинг']].map(function (s) {
@@ -3068,6 +3106,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
       var p = cache.profiles[e.user_id] || {}; return '<div><b>' + esc(e.user_id === user.id ? 'Ты' : (p.name || p.nick || '?')) + '</b>: ' + esc(e.text) + (e.xp ? ' <span class="tag">+' + e.xp + ' XP</span>' : '') + '<br><small>' + ago(e.created_at) + '</small></div>';
     }).join('') : '<div class="mut">Здесь появятся успехи друзей</div>') + '</div></div>';
 
+    if (view.pw) head += passHtml();
     return head + segs + '<div class="grid"><div>' + reqs.replace(' data-empty="1"', '') + list + searchBox + '</div><div>' + board + feed + '</div></div>';
   }
 
@@ -3237,6 +3276,8 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     var t = ev.target.closest('[data-act]'); if (!t || !isMine(t) || t.tagName === 'SELECT') return;
     var a = t.getAttribute('data-act'), id = t.getAttribute('data-id');
     if (a === 'tab') { view.tab = t.getAttribute('data-v'); setMsg(''); render(); }
+    else if (a === 'forgot') { var em = t.closest('form') && t.closest('form').elements.email; view.email = em ? em.value.trim() : ''; view.tab = 'forgot'; setMsg(''); render(); }
+    else if (a === 'pw') { view.pw = !view.pw; setMsg(''); render(); }
     else if (a === 'retry') run(async function () { await loadMe(); if (me) { await sync(); await refresh(); startRealtime(); checkFriendships(); } });
     else if (a === 'sec') { view.sec = t.getAttribute('data-v'); render(); }
     else if (a === 'logout') run(async function () { if (me && online()) await Promise.race([sync(), new Promise(function (r) { setTimeout(r, 8000); })]); stopRealtime(); await signOut(); if (window.SessionCloud) SessionCloud.paint(); });
@@ -3274,6 +3315,9 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
       if (r === 'confirm') { view.tab = 'login'; throw new Error('Мы отправили письмо на ' + v('email') + '. Открой ссылку из письма (если после неё браузер покажет ошибку, это не страшно), потом войди здесь.'); }
       await sync(); await refresh(); startRealtime(); checkFriendships(); reloadProfile();
     });
+    else if (k === 'forgot') { view.email = v('email'); run(async function () { await sendCode(view.email); view.tab = 'code'; }); }
+    else if (k === 'code') { var np = f.elements.pass.value; run(async function () { await resetPassword(view.email, v('code'), np); view.tab = 'login'; if (me) { await sync(); await refresh(); startRealtime(); checkFriendships(); reloadProfile(); } setMsg('Пароль изменён, ты в аккаунте', true); }); }
+    else if (k === 'newpass') { var np2 = f.elements.pass.value; run(async function () { await setPassword(np2); view.pw = false; }, 'Пароль изменён'); }
     else if (k === 'nick') run(async function () { await createProfile(v('nick')); await sync(); await refresh(); startRealtime(); checkFriendships(); });
     else if (k === 'search') { view.search = v('q'); run(async function () { view.results = view.search.length >= 2 ? await search(view.search) : null; }); }
     else if (k === 'wall') { var body = v('body'); if (!body) return; run(async function () { var d = curProfile(); await wallPost(d.profile.id, body); d.wall = await wallList(d.profile.id); }); }
@@ -3678,7 +3722,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
 })();
 
 </script>
-<script>try{SessionFriends.setAppVersion(18,'2.1','web')}catch(e){}</script>
+<script>try{SessionFriends.setAppVersion(19,'2.2','web')}catch(e){}</script>
 <script id="hero-src" type="text/plain"><!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Персонаж, профиль и друзья</title>
 
