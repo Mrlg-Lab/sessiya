@@ -2043,6 +2043,317 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
 </script>
 <script>
 /* =====================================================================
+   «Сессия»: облачное хранение. Предметы, вопросы, конспекты, отметки, рекорды и категории
+   лежат в таблице user_data (Supabase) и привязаны к аккаунту. Вызывается из friends.js при каждой синхронизации.
+   Слияние трёхстороннее: база (последнее общее состояние) + устройство + облако. Отметки берутся более свежие,
+   конспекты не теряются никогда. Без входа и без сети приложение работает как раньше.
+   ===================================================================== */
+(function () {
+  'use strict';
+  var KEY = 'sf_cloud';
+  var mem = null;       // {uid, rev, base, at}: копия в памяти, если в localStorage не хватило места
+  var dirtyTimer = null;
+
+  // ---------- мелочи ----------
+  function lsGet(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+  function lsDel(k) { try { localStorage.removeItem(k); } catch (e) {} }
+  function clone(x) { return x == null ? x : JSON.parse(JSON.stringify(x)); }
+  // одинаковый текст для одинаковых данных: jsonb на сервере меняет порядок ключей
+  function canon(x) {
+    if (x === null || typeof x !== 'object') { var s = JSON.stringify(x); return s === undefined ? 'null' : s; }
+    if (Array.isArray(x)) return '[' + x.map(canon).join(',') + ']';
+    return '{' + Object.keys(x).filter(function (k) { return x[k] !== undefined; }).sort().map(function (k) { return JSON.stringify(k) + ':' + canon(x[k]); }).join(',') + '}';
+  }
+  function same(a, b) { return canon(a) === canon(b); }
+  function norm(t) { return String(t || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/g, ' ').trim() || String(t || '').trim(); }
+  function byId(list) { var m = new Map(); (list || []).forEach(function (x) { m.set(x.id, x); }); return m; }
+  function pristineQ(q) { return !q.st && !q.n && !(q.a && q.a.trim()); }
+  function pristineS(s) { return !s.date && !Object.keys(s.best || {}).length && (s.questions || []).every(pristineQ); }
+  function defaults() { try { return JSON.parse(document.getElementById('default-data').textContent).subjects; } catch (e) { return []; } }
+
+  // что уходит в облако: всё, кроме открытой сейчас вкладки категории (она у каждого устройства своя)
+  function docOf(d) { var o = clone(d); delete o.curCat; return o; }
+
+  // ---------- слияние ----------
+  // Один и тот же предмет на двух устройствах создан с разными id. Берём id из облака: сначала по id, потом по названию или тексту.
+  function alignIds(list, remote, key) {
+    var rIds = byId(remote), lIds = byId(list), free = new Map(), map = new Map();
+    remote.forEach(function (r) { if (!lIds.has(r.id)) { var k = norm(r[key]); if (!free.has(k)) free.set(k, []); free.get(k).push(r); } });
+    list.forEach(function (l) {
+      if (rIds.has(l.id)) return;
+      var f = free.get(norm(l[key])); if (f && f.length) { var r = f.shift(); map.set(l.id, r.id); l.id = r.id; }
+    });
+    return map;
+  }
+  function align(local, remote) {
+    var n = alignIds(local.subjects, remote.subjects, 'name').size, R = byId(remote.subjects);
+    local.subjects.forEach(function (s) {
+      var r = R.get(s.id); if (!r) return;
+      var m = alignIds(s.questions, r.questions, 't'); n += m.size;
+      if (m.size) s.tickets = (s.tickets || []).map(function (t) { return t.map(function (id) { return m.get(id) || id; }); });
+    });
+    return n;
+  }
+  // значение: изменилось только на одной стороне → берём её; на обеих → resolve
+  function pick(b, l, r, has, resolve) {
+    if (same(l, r)) return l;
+    if (has) { if (same(l, b)) return r; if (same(r, b)) return l; }
+    return resolve ? resolve(l, r) : (l === undefined || l === '' || l === null ? r : l);
+  }
+  function mergeNote(l, r) {
+    l = l || ''; r = r || ''; var lt = l.trim(), rt = r.trim();
+    if (!lt) return r; if (!rt) return l;
+    if (lt.indexOf(rt) >= 0) return l; if (rt.indexOf(lt) >= 0) return r;
+    return rt + '\n\n— с другого устройства —\n' + lt;
+  }
+  function prog(q) { return q ? { st: q.st || 0, n: q.n || 0, last: q.last || 0 } : undefined; }
+  function mergeProg(l, r) {
+    var l0 = !l.st && !l.n, r0 = !r.st && !r.n;
+    if (l0 !== r0) return l0 ? r : l;
+    if (l.last !== r.last) return l.last > r.last ? l : r;
+    return (l.st * 1e6 + l.n) >= (r.st * 1e6 + r.n) ? l : r;
+  }
+  function mergeQ(b, l, r) {
+    var o = Object.assign({}, l, r), h = !!b; b = b || {};
+    Object.keys(o).forEach(function (k) { if (k !== 'id' && k !== 'st' && k !== 'n' && k !== 'last') o[k] = pick(b[k], l[k], r[k], h, k === 'a' ? mergeNote : null); });
+    var p = pick(h ? prog(b) : undefined, prog(l), prog(r), h, mergeProg);
+    o.st = p.st; o.n = p.n; if (p.last) o.last = p.last; else delete o.last;
+    return o;
+  }
+  // список: порядок облака, новые с устройства в конец. Удаление действует, если на другой стороне запись не меняли.
+  function mergeList(b, l, r, merge, dropLocal) {
+    var B = b ? byId(b) : null, L = byId(l), R = byId(r), out = [], seen = new Set();
+    r.forEach(function (x) {
+      if (seen.has(x.id)) return; seen.add(x.id);
+      var y = L.get(x.id);
+      if (y) out.push(merge(B && B.get(x.id), y, x));
+      else if (!(B && B.has(x.id) && same(B.get(x.id), x))) out.push(clone(x));
+    });
+    l.forEach(function (y) {
+      if (seen.has(y.id)) return; seen.add(y.id);
+      if (B && B.has(y.id) && same(B.get(y.id), y)) return;
+      if (!B && dropLocal && dropLocal(y)) return;
+      out.push(clone(y));
+    });
+    return out;
+  }
+  function mergeSet(b, l, r) {
+    b = b || []; l = l || []; r = r || [];
+    return r.filter(function (x) { return l.indexOf(x) >= 0 || b.indexOf(x) < 0; }).concat(l.filter(function (x) { return r.indexOf(x) < 0 && b.indexOf(x) < 0; }))
+      .filter(function (x, i, a) { return a.indexOf(x) === i; });
+  }
+  function mergeBest(l, r) { var o = Object.assign({}, r || {}); Object.keys(l || {}).forEach(function (k) { if (o[k] == null || l[k] > o[k]) o[k] = l[k]; }); return o; }
+
+  // base может быть null (первая встреча устройства с аккаунтом). local меняется: ему выданы id из облака.
+  function merge(base, local, remote) {
+    var defs = defaults(), defName = new Set(defs.map(function (d) { return norm(d.name); })), h = !!base;
+    var newSeed = new Set((local.seeded || []).filter(function (n) { return (remote.seeded || []).indexOf(n) < 0; }).map(norm));
+    var isDef = function (s) { return defName.has(norm(s.name)) && !newSeed.has(norm(s.name)); };
+    var out = Object.assign({}, local, remote), b0 = base || {};
+    Object.keys(out).forEach(function (k) { if (k !== 'subjects' && k !== 'cats' && k !== 'seeded') out[k] = pick(b0[k], local[k], remote[k], h); });
+    out.subjects = mergeList(base && base.subjects, local.subjects, remote.subjects, function (b, l, r) {
+      var o = Object.assign({}, l, r), sb = b || {}, hb = !!b;
+      Object.keys(o).forEach(function (k) { if (k !== 'id' && k !== 'questions') o[k] = pick(sb[k], l[k], r[k], hb, k === 'best' ? mergeBest : null); });
+      o.questions = mergeList(b && b.questions, l.questions, r.questions, mergeQ, function (q) { return isDef(l) && pristineQ(q); });
+      var ids = byId(o.questions);
+      o.tickets = (o.tickets || []).map(function (t) { return t.filter(function (id) { return ids.has(id); }); }).filter(function (t) { return t.length; });
+      return o;
+    }, function (s) { return isDef(s) && pristineS(s); });   // встроенный предмет, который человек раньше удалил
+    out.cats = mergeSet(b0.cats, local.cats, remote.cats);
+    out.subjects.forEach(function (s) { if (s.cat && out.cats.indexOf(s.cat) < 0) out.cats.push(s.cat); });
+    if (local.seeded || remote.seeded) out.seeded = mergeSet([], local.seeded, remote.seeded);
+    delete out.curCat;
+    return out;
+  }
+
+  // ---------- применение на устройстве ----------
+  function fresh() {
+    var subs = defaults().map(function (s) { var x = mkSubject(s.name, s.kind, s.questions, s.tickets); x.cat = s.cat || DEF_CAT; return x; });
+    var d = { subjects: subs, cats: [] };
+    subs.forEach(function (s) { if (d.cats.indexOf(s.cat) < 0) d.cats.push(s.cat); });
+    return d;
+  }
+  function typing() { var a = document.activeElement; return !!a && /INPUT|TEXTAREA|SELECT/.test(a.tagName); }
+  function redraw() {
+    if (document.getElementById('ov')) return;
+    if (view.page === 'home' && !typing()) render();
+    else if (view.page === 'subject' && (!subj(view.id) || ((view.tab || 'list') === 'list' && !typing()))) render();
+  }
+  function applyDoc(doc) { var cur = db && db.curCat; db = clone(doc); if (cur) db.curCat = cur; rawSave(); redraw(); }
+  function knownMap(d) { var m = {}; d.subjects.forEach(function (s) { m[s.name] = (m[s.name] || 0) + s.questions.filter(function (q) { return q.st === 3; }).length; }); return m; }
+
+  // ---------- состояние ----------
+  function state(uid) { if (mem && mem.uid === uid) return mem; var s = lsGet(KEY); return s && s.uid === uid ? s : null; }
+  function setState(s) { mem = s; if (!lsSet(KEY, s)) lsSet(KEY, { uid: s.uid, rev: 0, base: null, at: s.at }); }
+  function lastUid() { var s = mem || lsGet(KEY); if (s && s.uid) return s.uid; var y = lsGet('sf_sync'); return (y && y.uid) || null; }
+
+  // ---------- в приложении уже занимались под другим аккаунтом ----------
+  function ask() {
+    return new Promise(function (res) {
+      var w = document.createElement('div'); w.className = 'sf-upd overlay';   // overlay: автообновление веб-версии не перезагрузит страницу под этим окном
+      w.innerHTML = '<div class="pn" role="dialog" aria-label="Чей это прогресс"><div style="font-size:44px">☁️</div><h3>Чей это прогресс?</h3>' +
+        '<p class="mut">На этом устройстве занимались под другим аккаунтом. Перенести предметы, отметки и конспекты в новый аккаунт или начать с чистого листа? Данные прежнего аккаунта останутся у него.</p>' +
+        '<div class="bt"><button data-c="clean">С чистого листа</button><button class="go" data-c="keep">Перенести</button></div></div>';
+      w.addEventListener('click', function (ev) { var b = ev.target.closest('[data-c]'); if (b) { w.remove(); res(b.getAttribute('data-c')); } });
+      document.body.appendChild(w);
+    });
+  }
+  function stash(uid, cfg) {
+    var me = lsGet(cfg.meKey); if (me) { delete me.avatar; delete me.cover; delete me.gallery; }   // картинки уже на сервере
+    var nm = null; try { nm = localStorage.getItem(cfg.nameKey); } catch (e) {}
+    var s = mem && mem.uid === uid ? mem : lsGet(KEY);
+    if (!lsSet('sf_stash_' + uid, { db: docOf(db), me: me, name: nm, st: s && s.uid === uid ? s : null })) throw new Error('Не хватает места, чтобы сменить аккаунт на этом устройстве');
+  }
+  function unstash(uid, cfg) {
+    var s = lsGet('sf_stash_' + uid);
+    if (s && s.me) lsSet(cfg.meKey, s.me); else lsDel(cfg.meKey);
+    try { if (s && s.name) localStorage.setItem(cfg.nameKey, s.name); else localStorage.removeItem(cfg.nameKey); } catch (e) {}
+    lsDel('sf_sync');
+    return s;
+  }
+
+  // Облака у аккаунта ещё нет, а устройство новое: отметки берём из таблицы progress (её вела прежняя версия)
+  async function recover(sb, uid, cfg) {
+    var r = await sb.from('progress').select('subject,total,statuses').eq('user_id', uid); if (r.error) throw r.error;
+    var m = {}; (r.data || []).forEach(function (x) { m[x.subject] = x; });
+    var n = 0;
+    db.subjects.forEach(function (s) {
+      var x = m[(cfg.subjectPrefix + s.name).slice(0, 120)]; if (!x || x.total !== s.questions.length || x.statuses.length !== x.total) return;
+      s.questions.forEach(function (q, i) { if (pristineQ(q) && +x.statuses[i]) { q.st = +x.statuses[i]; n++; } });
+    });
+    if (n) { rawSave(); redraw(); }
+    return n;
+  }
+
+  // ---------- синхронизация ----------
+  // Возвращает {gained: {предмет: сколько «знаю» пришло из облака}}
+  async function sync(sb, uid, cfg) {
+    if (typeof db === 'undefined' || !db || !Array.isArray(db.subjects)) return { wait: true };
+    var gained = {}, T = function () { return sb.from('user_data'); };
+    var get = async function (cols) { var r = await T().select(cols).eq('user_id', uid).eq('app', cfg.app).maybeSingle(); if (r.error) throw r.error; return r.data; };
+    var st = state(uid), prev = lastUid(), head = null;
+
+    if (!st && prev && prev !== uid) {                       // сменился аккаунт
+      head = await get('rev');
+      var saved = lsGet('sf_stash_' + uid);
+      if (head || saved || (await ask()) === 'clean') {
+        stash(prev, cfg);
+        var back = unstash(uid, cfg);
+        if (back && back.st) st = back.st;
+        applyDoc(back ? back.db : fresh());
+        if (st) setState(st); else { mem = null; lsDel(KEY); }
+        lsDel('sf_stash_' + uid);
+      }
+    }
+    var wasHere = prev === uid;
+
+    for (var i = 0; i < 4; i++) {
+      head = await get('rev');
+      if (!head) {
+        if (!wasHere && !i) await recover(sb, uid, cfg);
+        var first = docOf(db);
+        var ins = await T().insert({ app: cfg.app, data: first }).select('rev').single();
+        if (ins.error) { if (ins.error.code === '23505') continue; throw ins.error; }
+        setState({ uid: uid, rev: ins.data.rev, base: first, at: Date.now() });
+        return done(gained);
+      }
+      if (!st || !st.base || st.rev !== head.rev) {
+        var row = await get('data,rev'); if (!row) continue;
+        // дальше до applyDoc без ожиданий, чтобы не потерять то, что человек нажмёт в это время
+        var local = docOf(db), remapped = align(local, row.data);
+        if (remapped && view.page === 'subject' && ((view.tab || 'list') !== 'list' || typing())) return { wait: true };   // идёт тест: сольём позже
+        var before = knownMap(db), merged = merge(st && st.base, local, row.data);
+        if (!same(merged, docOf(db))) {
+          if (view.page === 'subject' && remapped) { view.open = null; var nm = subj(view.id), tw = nm && merged.subjects.find(function (s) { return norm(s.name) === norm(nm.name); }); if (tw) view.id = tw.id; }
+          applyDoc(merged);
+        }
+        var after = knownMap(merged);
+        Object.keys(after).forEach(function (k) { var d = after[k] - (before[k] || 0); if (d) gained[k] = (gained[k] || 0) + d; });
+        st = { uid: uid, rev: row.rev, base: row.data, at: Date.now() }; setState(st);
+      }
+      var now = docOf(db);
+      if (same(now, st.base)) { st.at = Date.now(); setState(st); return done(gained); }
+      var up = await T().update({ data: now }).eq('user_id', uid).eq('app', cfg.app).eq('rev', st.rev).select('rev');
+      if (up.error) throw up.error;
+      if (up.data && up.data.length) { setState({ uid: uid, rev: up.data[0].rev, base: now, at: Date.now() }); return done(gained); }
+      // пока отправляли, другое устройство записало своё: читаем и сливаем ещё раз
+    }
+    throw new Error('Данные меняются на другом устройстве, попробую ещё раз сам');
+  }
+  function done(gained) { paint(); return { gained: gained }; }
+
+  // ---------- профиль: персонаж, имя, статус, стиль ----------
+  // loc: что на устройстве, srv: строка profiles, base: хэши последнего общего состояния. Возвращает, что отправить, и пишет пришедшее.
+  function mergeProfile(loc, srv, base, cfg, hash) {
+    var keys = ['name', 'status', 'about', 'vibe', 'character', 'stickers', 'privacy'], patch = {}, p = lsGet(cfg.meKey) || {}, wrote = false;
+    var hold = !!document.getElementById('heroFr');           // открыт редактор персонажа: не меняем под руками
+    var H = function (v) { return hash(canon(v)); };
+    var empty = function (v) { return v == null || v === '' || (typeof v === 'object' && !Object.keys(v).length); };
+    keys.forEach(function (k) {
+      var l = loc[k], s = srv[k], b = base[k], raw = k === 'character' ? p.char : p[k];
+      if (l === undefined && b != null && k !== 'name' && raw !== undefined && empty(raw)) l = Array.isArray(s) ? [] : typeof s === 'string' ? '' : undefined;   // стёрли на устройстве
+      if (l !== undefined && H(l) === H(s)) { base[k] = H(s); return; }
+      if (l !== undefined && (b != null ? H(l) !== b : empty(s))) { patch[k] = l; return; }
+      if (empty(s) && b == null) return;
+      if (hold) return;
+      if (k === 'name') { try { if (s) localStorage.setItem(cfg.nameKey, s); } catch (e) {} if (p.name !== undefined) { p.name = s; wrote = true; } }
+      else { p[k === 'character' ? 'char' : k] = clone(s); wrote = true; }
+      base[k] = H(s);
+    });
+    if (wrote) lsSet(cfg.meKey, p);
+    return patch;
+  }
+
+  // ---------- кнопка ☁ в шапке ----------
+  function info() { var F = window.SessionFriends, u = F && F.user, s = u && state(u.id); return { user: u, at: s && s.at, dirty: !!(s && s.base && db && !same(docOf(db), s.base)), off: navigator.onLine === false, err: F && F.lastError }; }
+  function when(t) { var s = (Date.now() - t) / 1000; return s < 90 ? 'только что' : s < 3600 ? Math.round(s / 60) + ' мин назад' : s < 86400 ? Math.round(s / 3600) + ' ч назад' : new Date(t).toLocaleDateString('ru-RU'); }
+  function text() {
+    var i = info();
+    if (!i.user) return 'Войди в аккаунт, чтобы данные хранились в облаке';
+    if (i.off) return 'Нет сети: сохранено на устройстве, в облако отправлю позже';
+    if (!i.at || (i.err && Date.now() - i.at > 120000)) return i.err || 'Ещё не сохранено в облаке';
+    return i.dirty ? 'Есть новые изменения, отправляю в облако' : 'Всё сохранено в облаке · ' + when(i.at);
+  }
+  var btn = null;
+  function paint() {
+    if (!btn) return; var i = info();
+    var ok = i.user && i.at && !i.off && !(i.err && Date.now() - i.at > 120000);
+    btn.classList.toggle('warn', !ok); btn.title = text(); btn.setAttribute('aria-label', text());
+  }
+  async function press() {
+    var F = window.SessionFriends; if (!F) return;
+    if (!F.user) { toast('Войди в аккаунт, и всё сохранится в облаке'); go('friends'); return; }
+    await F.sync(); paint(); toast(text());
+  }
+  function mountButton() {
+    var h = document.querySelector('header'); if (!h || !window.SessionFriends || !SessionFriends.configured) return;
+    var st = document.createElement('style');
+    st.textContent = '.cloudB{position:relative}.cloudB::after{content:"";position:absolute;right:5px;top:5px;width:10px;height:10px;border-radius:50%;background:#34c77b;border:2px solid #fff}.cloudB.warn::after{background:#ff9f1a}';
+    document.head.appendChild(st);
+    btn = document.createElement('button'); btn.className = 'cloudB'; btn.textContent = '☁️'; btn.onclick = press;
+    var sp = h.querySelector('.sp'); if (sp) sp.after(btn); else h.appendChild(btn);
+    paint(); setInterval(paint, 20000);
+  }
+
+  // ---------- отправка вскоре после изменений ----------
+  var rawSave = window.saveNow;
+  window.saveNow = function () {
+    var r = rawSave.apply(this, arguments);
+    clearTimeout(dirtyTimer);
+    dirtyTimer = setTimeout(function () { var F = window.SessionFriends; if (F && F.user) F.sync(); }, 5000);
+    return r;
+  };
+  document.addEventListener('visibilitychange', function () { var F = window.SessionFriends; if (document.hidden && F && F.user && info().dirty) F.sync(); });
+  // шапку рисует скрипт ниже по странице, поэтому кнопку ставим, когда загрузится всё
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountButton); else setTimeout(mountButton, 0);
+
+  window.SessionCloud = { sync: sync, mergeProfile: mergeProfile, merge: merge, align: align, canon: canon, status: text, paint: paint, forget: function () { mem = null; lsDel(KEY); } };
+})();
+
+</script>
+<script>
+/* =====================================================================
    «Сессия»: друзья через Supabase. Клиентский модуль.
    Нужна библиотека supabase.umd.js (глобальный объект `supabase`) до этого файла.
 
@@ -2288,9 +2599,21 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     if (!me) await loadMe();
     if (!me) return 'no-profile';
 
+    // 0) облако: предметы, конспекты и отметки. Сначала забираем чужие изменения, иначе новое устройство затёрло бы прогресс нулями
+    var gained = {}, C = window.SessionCloud;
+    if (C) {
+      var cr = await C.sync(sb, user.id, CFG);
+      if (cr.wait) return 'wait';
+      gained = cr.gained;
+      await loadMe(); if (!me) return 'no-profile';
+      if (noServer) throw new Error(lastErr);
+    }
+
     var st = LS.get('sf_sync', null);
     var first = !st || st.uid !== user.id;
     if (first) st = { uid: user.id, subj: {}, known: {}, prof: '', img: {} };
+    // «знаю», пришедшие из облака, уже были в ленте с другого устройства
+    Object.keys(gained).forEach(function (n) { var k = CFG.subjectPrefix + n; if (st.known[k] != null) st.known[k] += gained[n]; });
 
     // 1) прогресс по предметам: только изменившиеся
     var subs = localSubjects(), changed = [], events = [], totalKnown = 0;
@@ -2327,12 +2650,14 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     var loc = localProfile();
     var xp = totalKnown * CFG.xpPerQuestion;
     var patch = { xp: xp, level: Math.min(999, 1 + Math.floor(xp / 200)) };
-    ['name', 'status', 'about', 'vibe', 'character', 'stickers', 'privacy'].forEach(function (k) { if (loc[k] !== undefined) patch[k] = loc[k]; });
+    if (C) { st.pf = st.pf || {}; Object.assign(patch, C.mergeProfile(loc, me, st.pf, CFG, hash)); }
+    else ['name', 'status', 'about', 'vibe', 'character', 'stickers', 'privacy'].forEach(function (k) { if (loc[k] !== undefined) patch[k] = loc[k]; });
     var ph = hash(JSON.stringify(patch));
-    if (ph !== st.prof) {
+    if (ph !== st.prof || (C && Object.keys(patch).length > 2)) {
       var u = await sb.from('profiles').update(patch).eq('id', user.id).select().single();
       if (u.error) throw u.error;
       me = u.data; cache.profiles[me.id] = me; saveMeLocal(); st.prof = ph;
+      if (C) C.mergeProfile(localProfile(), me, st.pf, CFG, hash);   // запомнить отправленное как общее
     }
 
     // 3) картинки из профиля приложения (dataURL) → хранилище
@@ -2433,7 +2758,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     for (var k of ['avatar', 'cover', 'gallery']) { var l = await sb.storage.from('media').list(user.id + '/' + k, { limit: 100 }); (l.data || []).forEach(function (f) { files.push(user.id + '/' + k + '/' + f.name); }); }
     if (files.length) await sb.storage.from('media').remove(files);
     var r = await sb.rpc('delete_my_account'); if (r.error) throw r.error;
-    await signOut(); LS.del('sf_sync');
+    await signOut(); LS.del('sf_sync'); if (window.SessionCloud) SessionCloud.forget();
   }
 
   // ------------------------------------------------------------------
@@ -2687,7 +3012,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
   function authHtml() {
     var reg = view.tab === 'reg';
     return '<div class="box" style="max-width:440px;margin:0 auto"><h3>' + (reg ? 'Регистрация' : 'Вход') + '</h3>' +
-      '<p class="mut">Аккаунт нужен для друзей, профиля и рейтинга. Учиться можно и без него.</p>' + view.msg +
+      '<p class="mut">С аккаунтом предметы, отметки и конспекты хранятся в облаке и вернутся на любом устройстве после входа. Ещё он нужен для друзей и рейтинга.</p>' + view.msg +
       '<form data-form="' + (reg ? 'reg' : 'login') + '"><label class="mut">Почта</label><input name="email" type="email" autocomplete="email" inputmode="email" required>' +
       '<label class="mut">Пароль</label><input name="pass" type="password" minlength="6" autocomplete="' + (reg ? 'new-password' : 'current-password') + '" required>' +
       (reg ? '<label class="mut">Ник (по нему тебя найдут): латиница, цифры, _</label><input name="nick" pattern="[a-zA-Z0-9_]{3,20}" autocapitalize="off" autocorrect="off" required>' : '') +
@@ -2705,7 +3030,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     var st = LS.get('sf_sync', null);
     var head = '<div class="box head"><div class="row" style="justify-content:space-between"><div class="row link" data-act="open" data-id="' + me.id + '">' + avatarHtml(me, u) +
       '<div><b>' + esc(me.name || me.nick) + '</b> <span class="mut">@' + esc(me.nick) + '</span><br><span class="mut">' +
-      (online() ? (lastErr ? '⚠ ' + esc(lastErr) : st && st.at ? 'прогресс отправлен ' + ago(st.at) : 'прогресс ещё не отправлен') : 'нет сети: прогресс отправится позже') + '</span></div></div>' +
+      (online() ? (lastErr ? '⚠ ' + esc(lastErr) : st && st.at ? '☁️ сохранено в облаке ' + ago(st.at) : 'ещё не сохранено в облаке') : 'нет сети: в облако отправлю позже') + '</span></div></div>' +
       '<div class="row hbtn"><select data-act="privacy" aria-label="Кто видит мой прогресс" style="width:auto;margin:0">' +
       '<option value="friends"' + (me.privacy === 'friends' ? ' selected' : '') + '>Прогресс видят друзья</option><option value="me"' + (me.privacy === 'me' ? ' selected' : '') + '>Прогресс вижу только я</option></select>' +
       '<button data-act="sync" aria-label="Обновить">⟳</button><button class="no" data-act="logout">Выйти</button></div></div>' + view.msg + '</div>';
@@ -2914,7 +3239,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     if (a === 'tab') { view.tab = t.getAttribute('data-v'); setMsg(''); render(); }
     else if (a === 'retry') run(async function () { await loadMe(); if (me) { await sync(); await refresh(); startRealtime(); checkFriendships(); } });
     else if (a === 'sec') { view.sec = t.getAttribute('data-v'); render(); }
-    else if (a === 'logout') run(async function () { stopRealtime(); await signOut(); });
+    else if (a === 'logout') run(async function () { if (me && online()) await Promise.race([sync(), new Promise(function (r) { setTimeout(r, 8000); })]); stopRealtime(); await signOut(); if (window.SessionCloud) SessionCloud.paint(); });
     else if (a === 'sync') run(async function () { await sync(); if (lastErr) throw new Error(lastErr); await refresh(); });
     else if (a === 'add') run(async function () { var r = await request(t.getAttribute('data-nick')); if (view.search) view.results = await search(view.search); await refresh(); await reloadCur(); setMsg(r === 'friend' ? 'Вы теперь друзья!' : 'Заявка отправлена. Как только примут, всплывёт уведомление', true); });
     else if (a === 'accept') run(async function () { await accept(id); await checkFriendships(true); if (view.search) view.results = await search(view.search); await refresh(); await reloadCur(); }, 'Вы теперь друзья!');
@@ -3340,7 +3665,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     setCharacterRenderer: function (fn) { charFn = typeof fn === 'function' ? fn : null; },
     enableSystemNotifications: function () { try { if (window.Notification && Notification.permission === 'default') return Notification.requestPermission(); } catch (e) {} },
     configure: function (o) { o = o || {}; if (o.url) SB_URL = o.url; if (o.key) SB_KEY = o.key; ['dbKey', 'meKey', 'nameKey', 'syncEveryMs', 'xpPerQuestion', 'app', 'subjectPrefix'].forEach(function (k) { if (o[k] != null) CFG[k] = o[k]; }); sb = null; },
-    get user() { return user; }, get profile() { return me; }, get configured() { return configured(); },
+    get user() { return user; }, get lastError() { return lastErr; }, get profile() { return me; }, get configured() { return configured(); },
     api: {
       signUp: signUp, signIn: signIn, signOut: signOut, createProfile: createProfile, updateProfile: updateProfile, deleteAccount: deleteAccount,
       search: search, request: request, accept: accept, unlink: unlink, block: block, report: report,
@@ -3353,7 +3678,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
 })();
 
 </script>
-<script>try{SessionFriends.setAppVersion(17,'2.0','web')}catch(e){}</script>
+<script>try{SessionFriends.setAppVersion(18,'2.1','web')}catch(e){}</script>
 <script id="hero-src" type="text/plain"><!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Персонаж, профиль и друзья</title>
 
@@ -5747,7 +6072,7 @@ window.__ov=1;if(db)render();
   function bar(html) { const old = document.querySelector('.webBar'); if (old) old.remove(); const d = document.createElement('div'); d.className = 'webBar'; d.setAttribute('role', 'status'); d.innerHTML = html; document.body.appendChild(d); return d; }
 
   if (iOS && !installed && Date.now() - (+get('web_hint') || 0) > 3 * 864e5) {
-    const d = bar('<b>Установи «Сессию» на iPhone</b><ol><li>Открой эту страницу в Safari</li><li>Нажми «Поделиться» (квадрат со стрелкой; может быть в меню «•••»)</li><li>Выбери «На экран „Домой“»</li></ol>Начинай заниматься уже с иконки: прогресс из Safari туда может не перенестись.<div class="wbr"><button>Понятно</button></div>');
+    const d = bar('<b>Установи «Сессию» на iPhone</b><ol><li>Открой эту страницу в Safari</li><li>Нажми «Поделиться» (квадрат со стрелкой; может быть в меню «•••»)</li><li>Выбери «На экран „Домой“»</li></ol>Потом открой «Сессию» с иконки и войди в аккаунт во вкладке «Друзья»: прогресс появится сам.<div class="wbr"><button>Понятно</button></div>');
     d.querySelector('button').onclick = () => { set('web_hint', Date.now()); d.remove(); };
   }
 
