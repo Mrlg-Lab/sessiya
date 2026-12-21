@@ -539,6 +539,7 @@ header .nv button i{font-style:normal}
 #gfxP button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;background:#1d1840;border:1px solid #3a3170;color:#eef0ff;border-radius:12px;padding:8px 12px;font:700 14px Manrope,sans-serif;cursor:pointer}
 #gfxP button small{font-weight:500;font-size:11.5px;color:#a8aede;margin-top:2px}
 #gfxP button.on{background:#ffd86b;color:#1a1530;border-color:#ffd86b}#gfxP button.on small{color:#4a3f20}
+#gfxP .gfxH{margin-top:8px}#gfxP{max-height:calc(100% - 24px);overflow:auto}@media(min-width:701px){#gfxP{top:auto;bottom:14px;transform:none}}
 #stage.inP #gfxP{display:none}
 @media(max-width:700px){#gfxP{right:58px;top:12px;transform:none}}
 @media(max-width:700px){
@@ -3381,6 +3382,16 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
     if (!force && !rel.required && later.v === rel.version_code && Date.now() - later.t < 86400000) return rel;
     showUpdate(rel); return rel;
   }
+  // Кнопка «Проверить обновления»: в отличие от checkUpdate сообщает об ошибке связи. Возвращает релиз или null (версия последняя).
+  async function checkUpdateNow() {
+    if (!configured()) throw new Error('not configured');
+    client();
+    var r = await sb.from('app_release_channels').select('*').eq('app', CFG.app).eq('platform', platform()).maybeSingle();
+    if (r.error) throw r.error;
+    var rel = r.data;
+    if (!rel || !(APP.code ? rel.version_code > APP.code : cmpVer(rel.version, APP.name) > 0)) return null;
+    showUpdate(rel); return rel;
+  }
   function showUpdate(rel) {
     updShown = true; css();
     var old = document.querySelector('.sf-upd'); if (old) old.remove();
@@ -3700,6 +3711,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
   window.SessionFriends = {
     setAppVersion: function (code, name, plat) { APP.code = +code || 0; APP.name = name || ''; if (plat) APP.platform = plat; },
     checkUpdate: function (force) { return checkUpdate(force !== false); },
+    checkUpdateNow: checkUpdateNow, get appVersion() { return APP.name; },
     mountChat: mountChat, openChat: function (uid) { return openChat(uid); },
     onUnread: function (fn) { if (typeof fn === 'function') { chat.unreadFns.push(fn); try { fn(chat.unread); } catch (e) {} } },
     onOpenChat: function (fn) { openChatHook = typeof fn === 'function' ? fn : null; },
@@ -3722,7 +3734,7 @@ window.SF_STICKERS=[{"k": "m1", "n": "Улыбака", "src": "data:image/webp;b
 })();
 
 </script>
-<script>try{SessionFriends.setAppVersion(19,'2.2','web')}catch(e){}</script>
+<script>try{SessionFriends.setAppVersion(20,'2.3','web')}catch(e){}</script>
 <script id="hero-src" type="text/plain"><!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Персонаж, профиль и друзья</title>
 
@@ -5815,7 +5827,7 @@ const hdr=document.querySelector('header');
 const stage=document.createElement('section');stage.id='stage';stage.setAttribute('aria-label','Космос предметов');
 stage.innerHTML=`<div id="neb" aria-hidden="true"><i class="n1"></i><i class="n2"></i><i class="n3"></i><i class="n4"></i></div><div id="cam"></div>
 <div id="hud"><div id="hudCats" class="hcats"></div><div class="hsum" id="hudSum"></div></div>
-<div id="zc"><button id="zIn" aria-label="Приблизить">＋</button><button id="zOut" aria-label="Отдалить">－</button><button id="zHome" aria-label="Показать все планеты">⌂</button><button id="gfxB" aria-label="Графика" title="Графика">⚙</button></div><div id="gfxP" hidden><b>Графика</b><button data-q="low">🔋 Лёгкая<small>без анимаций фона, быстро на телефоне</small></button><button data-q="mid">⚖️ Средняя<small>планеты крутятся, небо мерцает</small></button><button data-q="high">✨ Красивая<small>всё: туманности, кометы, звёзды</small></button></div>
+<div id="zc"><button id="zIn" aria-label="Приблизить">＋</button><button id="zOut" aria-label="Отдалить">－</button><button id="zHome" aria-label="Показать все планеты">⌂</button><button id="gfxB" aria-label="Настройки" title="Настройки">⚙</button></div><div id="gfxP" hidden><b>Графика</b><button data-q="low">🔋 Лёгкая<small>без анимаций фона, быстро на телефоне</small></button><button data-q="mid">⚖️ Средняя<small>планеты крутятся, небо мерцает</small></button><button data-q="high">✨ Красивая<small>всё: туманности, кометы, звёзды</small></button><b class="gfxH">Обновления</b><button id="updB">🔄 Проверить обновления<small id="updS" role="status"></small></button></div>
 <div id="mini" aria-hidden="true"></div>
 <div id="hint">Тяни космос · колесо мыши или два пальца — зум · нажми на планету ✦</div>
 <button class="hb hpf" id="hProf">👤 Мой профиль</button><div id="hudBtns"><button class="hb" id="hList">📋 Предметы списком</button><button class="hb" id="hAdd">＋ Добавить предмет</button></div>
@@ -6008,6 +6020,20 @@ document.addEventListener('pointerdown',e=>{const p=$('gfxP');if(p&&!p.hidden&&!
 document.addEventListener('visibilitychange',applyGfx);
 applyGfx();
 
+/* ---------- кнопка «Проверить обновления» в настройках ---------- */
+{const b=$('updB'),s=$('updS');let busy=false;
+ const ver=()=>{try{return SessionFriends.appVersion||''}catch(e){return ''}},idle=()=>{s.textContent=ver()?'сейчас версия '+ver():''};idle();
+ $('gfxB').addEventListener('click',()=>{if(!busy)idle()});
+ const slow=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(new Error('timeout')),ms))]);
+ b.onclick=async e=>{e.stopPropagation();if(busy)return;
+  if(navigator.onLine===false){s.textContent='нет интернета, попробуй позже';return}
+  busy=true;s.textContent='проверяю…';
+  try{const r=window.webCheckUpdate?await webCheckUpdate(t=>{s.textContent=t}):await slow(SessionFriends.checkUpdateNow(),15000);
+   if(!r)s.textContent='✔ у тебя последняя версия'+(ver()?', '+ver():'');
+   else if(!window.webCheckUpdate){idle();$('gfxP').hidden=true}
+  }catch(err){s.textContent='не удалось проверить, попробуй ещё раз'}
+  busy=false}}
+
 /* ---------- обновление внутри приложения ---------- */
 const AppUpdate={
  can(){return !!((ANDROID&&window.Android&&typeof Android.canSelfUpdate==='function')||SERVER)},
@@ -6145,6 +6171,19 @@ window.__ov=1;if(db)render();
     setInterval(() => { if (!document.hidden && Date.now() - last > 18e5) check(); }, 60000);
     document.addEventListener('visibilitychange', () => { if (document.hidden) tryApply(); else if (Date.now() - last > 3e5) check(); });
     addEventListener('online', check);
+    // кнопка «Проверить обновления»: человек просит сам, поэтому включаем новую версию сразу. true = обновляемся, false = версия последняя
+    window.webCheckUpdate = async say => {
+      const limit = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
+      if (!reg) reg = await limit(navigator.serviceWorker.ready, 10000);
+      last = Date.now(); await limit(reg.update(), 20000);
+      const w = reg.installing || reg.waiting;
+      if (!w || !navigator.serviceWorker.controller) return false;
+      say('скачиваю новую версию…');
+      if (w.state === 'installing') await limit(new Promise((ok, no) => w.addEventListener('statechange', () => w.state === 'redundant' ? no(new Error('install')) : ok())), 120000);
+      say('обновляю…'); asked = true; saveNow(); w.postMessage('update');
+      setTimeout(() => { asked = false; }, 15000);
+      return true;
+    };
   }
 })();
 </script>
