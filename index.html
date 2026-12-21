@@ -5751,21 +5751,31 @@ window.__ov=1;if(db)render();
     d.querySelector('button').onclick = () => { set('web_hint', Date.now()); d.remove(); };
   }
 
+  // Обновление само: новая версия скачивается в фоне и включается, когда человек ничего не теряет:
+  // открыт главный экран, нет окон, он не печатает и 3 секунды не касался экрана (или приложение свёрнуто).
+  // Во время теста, карточек или переписки ждём. Если приложение закрыть, новая версия включится при следующем запуске.
+  if (get('web_updated')) { try { localStorage.removeItem('web_updated'); } catch (e) {} setTimeout(() => toast('✔ «Сессия» обновлена'), 1500); }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    let asked = false;
-    const offer = w => {
-      if (!navigator.serviceWorker.controller) return;   // первая установка, а не обновление
-      const d = bar('<b>Вышла новая версия</b><br>Прогресс сохранится.<div class="wbr"><button data-l>Позже</button><button class="go" data-u>Обновить</button></div>');
-      d.querySelector('[data-l]').onclick = () => d.remove();
-      d.querySelector('[data-u]').onclick = () => { asked = true; flush(); w.postMessage('update'); };
+    let reg = null, asked = false, touched = 0, last = Date.now();
+    ['pointerdown', 'keydown', 'wheel', 'touchmove'].forEach(t => addEventListener(t, () => { touched = Date.now(); }, {passive: true, capture: true}));
+    const calm = () => {
+      const a = document.activeElement;
+      if (!db || view.page !== 'home' || document.querySelector('#ov,.overlay,.sf-ed,.sf-toast') || (a && /^(INPUT|TEXTAREA|SELECT|IFRAME)$/.test(a.tagName))) return false;
+      return document.hidden || Date.now() - touched > 3000;
     };
-    navigator.serviceWorker.addEventListener('controllerchange', () => { if (asked) location.reload(); });
-    navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'}).then(r => {
-      if (r.waiting) offer(r.waiting);
-      r.addEventListener('updatefound', () => { const w = r.installing; if (w) w.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); }); });
-      let last = Date.now();
-      document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 36e5) { last = Date.now(); r.update().catch(() => {}); } });
-    }).catch(() => {});
+    const tryApply = () => {
+      // без controller это первая установка, а не обновление
+      if (asked || !reg || !reg.waiting || !navigator.serviceWorker.controller || !calm()) return;
+      asked = true; saveNow(); reg.waiting.postMessage('update');
+      setTimeout(() => { asked = false; }, 15000);
+    };
+    const check = () => { if (reg && navigator.onLine !== false) { last = Date.now(); reg.update().catch(() => {}); } };
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (asked) { set('web_updated', 1); location.reload(); } });
+    navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'}).then(r => { reg = r; tryApply(); }).catch(() => {});
+    setInterval(tryApply, 2000);
+    setInterval(() => { if (!document.hidden && Date.now() - last > 18e5) check(); }, 60000);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) tryApply(); else if (Date.now() - last > 3e5) check(); });
+    addEventListener('online', check);
   }
 })();
 </script>
